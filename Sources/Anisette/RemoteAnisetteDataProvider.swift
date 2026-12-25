@@ -56,7 +56,7 @@ public struct RemoteAnisetteDataProvider: AnisetteDataProvider, Sendable {
         identifier: [UInt8],
         adiPb: [UInt8]
     ) async throws -> AnisetteDataResponse {
-        let cleanIdentifier = identifier.map { String(format: "%02x", $0) }.joined()
+        let encodedIdentifier = Data(identifier).base64EncodedString()
         let baseURL = serverURL.absoluteString.trimmingCharacters(in: CharacterSet(charactersIn: "/"))
 
         // 1. If adiPb is present, attempt v3 /v3/get_headers
@@ -69,7 +69,7 @@ public struct RemoteAnisetteDataProvider: AnisetteDataProvider, Sendable {
                 postReq.cachePolicy = .reloadIgnoringLocalCacheData
 
                 let payload: [String: String] = [
-                    "identifier": cleanIdentifier,
+                    "identifier": encodedIdentifier,
                     "adi_pb": Data(adiPb).base64EncodedString()
                 ]
                 postReq.httpBody = try JSONSerialization.data(withJSONObject: payload)
@@ -86,6 +86,36 @@ public struct RemoteAnisetteDataProvider: AnisetteDataProvider, Sendable {
                         if let result = json["result"], result == "GetHeadersError" {
                             let msg = json["message"] ?? "GetHeadersError"
                             throw AnisetteError.badServerResponse(statusCode: -1, payload: msg)
+                        }
+
+                        if let routingInfo = json[Constants.Anisette.Headers.routingInfo],
+                           !routingInfo.isEmpty {
+                            do {
+                                guard identifier.count == 16 else {
+                                    throw AnisetteError.invalidAnisetteData
+                                }
+                                let uuid = Data(identifier).withUnsafeBytes {
+                                    UUID(uuid: $0.load(as: uuid_t.self))
+                                }
+                                let identityDirectory = URL(fileURLWithPath: provisioningDir)
+                                    .appendingPathComponent(uuid.uuidString.lowercased(), isDirectory: true)
+                                try FileManager.default.createDirectory(
+                                    at: identityDirectory,
+                                    withIntermediateDirectories: true
+                                )
+                                try routingInfo.write(
+                                    to: identityDirectory.appendingPathComponent(AnisetteConstants.Files.rinfo),
+                                    atomically: true,
+                                    encoding: .utf8
+                                )
+                            } catch let error as AnisetteError {
+                                throw error
+                            } catch {
+                                throw AnisetteError.badServerResponse(
+                                    statusCode: -1,
+                                    payload: "Failed to persist server routing info: \(error.localizedDescription)"
+                                )
+                            }
                         }
                         return try AnisetteDataResponse(from: json)
                     }
@@ -148,7 +178,7 @@ public struct RemoteAnisetteDataProvider: AnisetteDataProvider, Sendable {
         let webSocketTask = URLSession.shared.webSocketTask(with: webSocketURL)
         webSocketTask.resume()
 
-        let cleanIdentifier = identifier.map { String(format: "%02x", $0) }.joined()
+        let encodedIdentifier = Data(identifier).base64EncodedString()
 
         do {
             while true {
@@ -159,7 +189,7 @@ public struct RemoteAnisetteDataProvider: AnisetteDataProvider, Sendable {
 
                 switch result {
                 case "GiveIdentifier":
-                    try await sendWebSocketJSON(["identifier": cleanIdentifier], to: webSocketTask)
+                    try await sendWebSocketJSON(["identifier": encodedIdentifier], to: webSocketTask)
 
                 case "GiveStartProvisioningData":
                     let spimBase64 = Data(spim).base64EncodedString()

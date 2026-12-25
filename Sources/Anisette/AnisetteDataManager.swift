@@ -305,13 +305,20 @@ public final class AnisetteDataManager: @unchecked Sendable {
         headers: AnisetteRequestHeaders?,
         identifier: UUID,
         clientInfo: String,
-        userAgent: String
+        userAgent: String,
+        isRemote: Bool
     ) -> AnisetteRequestHeaders {
         AnisetteRequestHeaders.defaultHeaders
             .applyingOverrides(headers)
             .with {
                 if $0.deviceID == nil {
                     $0.deviceID = identifier.uuidString.uppercased()
+                }
+                if isRemote && headers?.localUserID == nil {
+                    let identifierBytes = withUnsafeBytes(of: identifier.uuid) { Array($0) }
+                    let identifierData = Data(identifierBytes)
+                    let digest = SHA256.hash(data: identifierData)
+                    $0.localUserID = digest.map { String(format: "%02X", $0) }.joined()
                 }
                 if headers?.clientInfo == nil {
                     $0.clientInfo = clientInfo
@@ -549,7 +556,11 @@ public final class AnisetteDataManager: @unchecked Sendable {
             headers: headers,
             identifier: identifier,
             clientInfo: clientInfo,
-            userAgent: userAgent
+            userAgent: userAgent,
+            isRemote: {
+                if case .remote = resolvedMode { return true }
+                return false
+            }()
         )
         let requestFingerprint = remoteRequestFingerprint(
             identifier: identifier,
