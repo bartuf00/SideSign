@@ -596,29 +596,29 @@ public final class AnisetteDataManager: @unchecked Sendable {
             let anisetteData = try Self.validateAndCreateAnisetteData(from: rawHeaders)
 
             if case .remote(let serverURL) = resolvedMode {
-                remoteCacheLock.lock()
-                remoteCache = RemoteAnisetteCacheEntry(
-                    serverURL: serverURL,
-                    identifier: identifier,
-                    requestFingerprint: requestFingerprint,
-                    data: anisetteData,
-                    newAdiBlob: newBlob,
-                    timestamp: Date()
-                )
-                remoteCacheLock.unlock()
+                remoteCacheLock.withLock {
+                    remoteCache = RemoteAnisetteCacheEntry(
+                        serverURL: serverURL,
+                        identifier: identifier,
+                        requestFingerprint: requestFingerprint,
+                        data: anisetteData,
+                        newAdiBlob: newBlob,
+                        timestamp: Date()
+                    )
+                }
             }
 
             return (anisetteData, newBlob)
         } catch {
             if case .remote(let serverURL) = resolvedMode {
-                remoteCacheLock.lock()
-                if remoteCache?.serverURL == serverURL,
-                   remoteCache?.identifier == identifier,
-                   remoteCache?.requestFingerprint == requestFingerprint
-                {
-                    remoteCache = nil
+                remoteCacheLock.withLock {
+                    if remoteCache?.serverURL == serverURL,
+                       remoteCache?.identifier == identifier,
+                       remoteCache?.requestFingerprint == requestFingerprint
+                    {
+                        remoteCache = nil
+                    }
                 }
-                remoteCacheLock.unlock()
             }
             if let errorHandler = onError {
                 let shouldContinue = try await errorHandler(error)
