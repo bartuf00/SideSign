@@ -74,14 +74,38 @@ public struct RemoteAnisetteDataProvider: AnisetteDataProvider, Sendable {
                 ]
                 postReq.httpBody = try JSONSerialization.data(withJSONObject: payload)
 
-                if let (data, response) = try? await URLSession.shared.data(for: postReq),
-                   let httpResp = response as? HTTPURLResponse, httpResp.isSuccess,
-                   let json = try? JSONSerialization.jsonObject(with: data) as? [String: String] {
-                    if let result = json["result"], result == "GetHeadersError" {
-                        let msg = json["message"] ?? "GetHeadersError"
-                        throw AnisetteError.badServerResponse(statusCode: -1, payload: msg)
+                do {
+                    let (data, response) = try await URLSession.shared.data(for: postReq)
+                    guard let httpResp = response as? HTTPURLResponse else {
+                        throw AnisetteError.badServerResponse(statusCode: -1, payload: "Invalid v3 response")
                     }
-                    return try AnisetteDataResponse(from: json)
+                    if httpResp.isSuccess {
+                        guard let json = try? JSONSerialization.jsonObject(with: data) as? [String: String] else {
+                            throw AnisetteError.invalidAnisetteData
+                        }
+                        if let result = json["result"], result == "GetHeadersError" {
+                            let msg = json["message"] ?? "GetHeadersError"
+                            throw AnisetteError.badServerResponse(statusCode: -1, payload: msg)
+                        }
+                        return try AnisetteDataResponse(from: json)
+                    }
+
+                    // Only explicitly unsupported v3 endpoints may use legacy v1.
+                    // Transient 5xx/network failures must reach failover unchanged.
+                    guard [404, 405, 501].contains(httpResp.statusCode) else {
+                        let payload = String(data: data, encoding: .utf8) ?? ""
+                        throw AnisetteError.badServerResponse(statusCode: httpResp.statusCode, payload: payload)
+                    }
+                } catch let error as AnisetteError {
+                    switch error {
+                    case .badServerResponse(let statusCode, _)
+                        where [404, 405, 501].contains(statusCode):
+                        break
+                    default:
+                        throw error
+                    }
+                } catch {
+                    throw AnisetteError.badServerResponse(statusCode: -1, payload: error.localizedDescription)
                 }
             }
         }

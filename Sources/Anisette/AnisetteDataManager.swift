@@ -251,10 +251,13 @@ public final class AnisetteDataManager: @unchecked Sendable {
         let newAdiBlob: Data?
         let timestamp: Date
     }
+    private let remoteCacheLock = NSLock()
     private var remoteCache: RemoteAnisetteCacheEntry?
     
     public func clearCache() {
+        remoteCacheLock.lock()
         remoteCache = nil
+        remoteCacheLock.unlock()
     }
 
     public static var defaultBaseDirectory: URL {
@@ -423,7 +426,8 @@ public final class AnisetteDataManager: @unchecked Sendable {
         }
 
         if case .remote(let serverURL) = resolvedMode {
-            if let cache = remoteCache,
+            let cache = remoteCacheLock.withLock { remoteCache }
+            if let cache,
                cache.serverURL == serverURL,
                cache.identifier == identifier,
                Date().timeIntervalSince(cache.timestamp) < Constants.Anisette.remoteCacheDuration 
@@ -436,11 +440,11 @@ public final class AnisetteDataManager: @unchecked Sendable {
         let windowsClientInfo = "<PC> <Windows;6.2(0,0);9200> <com.apple.AuthKit/1 (com.apple.iTunes/12.12.4.1)>"
         let akdUserAgent = "akd/1.0 CFNetwork/808.1.4"
         var clientInfo = headers?.clientInfo ?? windowsClientInfo
-        if clientInfo.isEmpty || clientInfo.contains("MacBook") || clientInfo.contains("<Android;") {
+        if clientInfo.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
             clientInfo = windowsClientInfo
         }
         var userAgent = headers?.userAgent ?? akdUserAgent
-        if userAgent.isEmpty || userAgent.contains("Macintosh") || userAgent.contains("Xcode") {
+        if userAgent.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
             userAgent = akdUserAgent
         }
         let client = try await getClient(for: resolvedMode, clientInfo: clientInfo, userAgent: userAgent)
@@ -455,6 +459,7 @@ public final class AnisetteDataManager: @unchecked Sendable {
             let anisetteData = try Self.validateAndCreateAnisetteData(from: rawHeaders)
 
             if case .remote(let serverURL) = resolvedMode {
+                remoteCacheLock.lock()
                 remoteCache = RemoteAnisetteCacheEntry(
                     serverURL: serverURL,
                     identifier: identifier,
@@ -462,12 +467,17 @@ public final class AnisetteDataManager: @unchecked Sendable {
                     newAdiBlob: newBlob,
                     timestamp: Date()
                 )
+                remoteCacheLock.unlock()
             }
 
             return (anisetteData, newBlob)
         } catch {
-            if case .remote(let serverURL) = resolvedMode, remoteCache?.serverURL == serverURL {
-                remoteCache = nil
+            if case .remote(let serverURL) = resolvedMode {
+                remoteCacheLock.lock()
+                if remoteCache?.serverURL == serverURL {
+                    remoteCache = nil
+                }
+                remoteCacheLock.unlock()
             }
             if let errorHandler = onError {
                 let shouldContinue = try await errorHandler(error)

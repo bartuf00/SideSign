@@ -368,7 +368,7 @@ public extension DeveloperPortal {
             let rawStr = String(data: data, encoding: .utf8) ?? data.hexEncodedString()
             debugLog("[SideSign] GrandSlam still HTTP \(statusCode) after retries: \(rawStr.prefix(200))")
             throw ServerError.badServerResponse(
-                reason: "Apple sign-in refused the request (HTTP \(statusCode)). Try a Windows anisette server and sign in again.",
+                reason: "Apple sign-in refused the request (HTTP \(statusCode)). Try another anisette server and sign in again.",
                 jsonPayload: rawStr
             )
         }
