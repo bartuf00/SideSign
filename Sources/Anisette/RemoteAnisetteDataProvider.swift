@@ -46,8 +46,55 @@ public struct RemoteAnisetteDataProvider: AnisetteDataProvider, Sendable {
 
     private static let sessionManager = ProvisioningSessionManager()
 
+    private final class RoutingInfoStore: @unchecked Sendable {
+        private let lock = NSLock()
+        private var values: [String: String] = [:]
+
+        func store(_ value: String, for key: String) {
+            lock.withLock {
+                values[key] = value
+            }
+        }
+
+        func take(for key: String) -> String? {
+            lock.withLock {
+                values.removeValue(forKey: key)
+            }
+        }
+
+        func discard(for key: String) {
+            lock.withLock {
+                values.removeValue(forKey: key)
+            }
+        }
+    }
+
+    private static let routingInfoStore = RoutingInfoStore()
+
     public init(serverURL: URL) {
         self.serverURL = serverURL
+    }
+
+    static func takeRoutingInfo(for identifier: UUID, serverURL: URL) -> String? {
+        let key = routingInfoKey(identifier: identifier, serverURL: serverURL)
+        return routingInfoStore.take(for: key)
+    }
+
+    static func discardRoutingInfo(for identifier: UUID, serverURL: URL) {
+        let key = routingInfoKey(identifier: identifier, serverURL: serverURL)
+        routingInfoStore.discard(for: key)
+    }
+
+    private static func routingInfoKey(identifier: UUID, serverURL: URL) -> String {
+        let identifierBytes = withUnsafeBytes(of: identifier.uuid) { Array($0) }
+        let identifierData = Data(identifierBytes)
+        return "\(serverURL.absoluteString)|\(identifierData.base64EncodedString())"
+    }
+
+    private func storeRoutingInfo(_ routingInfo: String, identifier: [UInt8]) {
+        let identifierData = Data(identifier).base64EncodedString()
+        let key = "\(serverURL.absoluteString)|\(identifierData)"
+        Self.routingInfoStore.store(routingInfo, for: key)
     }
 
     public func getAnisetteHeaders(
@@ -90,32 +137,7 @@ public struct RemoteAnisetteDataProvider: AnisetteDataProvider, Sendable {
 
                         if let routingInfo = json[Constants.Anisette.Headers.routingInfo],
                            !routingInfo.isEmpty {
-                            do {
-                                guard identifier.count == 16 else {
-                                    throw AnisetteError.invalidAnisetteData
-                                }
-                                let uuid = Data(identifier).withUnsafeBytes {
-                                    UUID(uuid: $0.load(as: uuid_t.self))
-                                }
-                                let identityDirectory = URL(fileURLWithPath: provisioningDir)
-                                    .appendingPathComponent(uuid.uuidString.lowercased(), isDirectory: true)
-                                try FileManager.default.createDirectory(
-                                    at: identityDirectory,
-                                    withIntermediateDirectories: true
-                                )
-                                try routingInfo.write(
-                                    to: identityDirectory.appendingPathComponent(AnisetteConstants.Files.rinfo),
-                                    atomically: true,
-                                    encoding: .utf8
-                                )
-                            } catch let error as AnisetteError {
-                                throw error
-                            } catch {
-                                throw AnisetteError.badServerResponse(
-                                    statusCode: -1,
-                                    payload: "Failed to persist server routing info: \(error.localizedDescription)"
-                                )
-                            }
+                            storeRoutingInfo(routingInfo, identifier: identifier)
                         }
                         return try AnisetteDataResponse(from: json)
                     }

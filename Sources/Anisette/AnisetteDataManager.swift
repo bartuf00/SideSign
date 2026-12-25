@@ -598,13 +598,23 @@ public final class AnisetteDataManager: @unchecked Sendable {
         let client = try await getClient(for: resolvedMode, clientInfo: clientInfo, userAgent: userAgent)
 
         do {
-            let (rawHeaders, newBlob) = try await client.getAnisetteData(
+            var rawHeaders = try await client.getAnisetteData(
                 identifier: identifier,
                 storage: .memory(existingBlob: existingAdiBlob),
                 headers: effectiveHeaders
             )
 
-            let anisetteData = try Self.validateAndCreateAnisetteData(from: rawHeaders)
+            if case .remote(let serverURL) = resolvedMode {
+                let serverRoutingInfo = RemoteAnisetteDataProvider.takeRoutingInfo(
+                    for: identifier,
+                    serverURL: serverURL
+                )
+                if headers?.routingInfo == nil, let serverRoutingInfo {
+                    rawHeaders.headers[Constants.Anisette.Headers.routingInfo] = serverRoutingInfo
+                }
+            }
+
+            let anisetteData = try Self.validateAndCreateAnisetteData(from: rawHeaders.headers)
 
             if case .remote(let serverURL) = resolvedMode {
                 remoteCacheLock.withLock {
@@ -613,15 +623,19 @@ public final class AnisetteDataManager: @unchecked Sendable {
                         identifier: identifier,
                         requestFingerprint: requestFingerprint,
                         data: anisetteData,
-                        newAdiBlob: newBlob,
+                        newAdiBlob: rawHeaders.newBlob,
                         timestamp: Date()
                     )
                 }
             }
 
-            return (anisetteData, newBlob)
+            return (anisetteData, rawHeaders.newBlob)
         } catch {
             if case .remote(let serverURL) = resolvedMode {
+                RemoteAnisetteDataProvider.discardRoutingInfo(
+                    for: identifier,
+                    serverURL: serverURL
+                )
                 remoteCacheLock.withLock {
                     if remoteCache?.serverURL == serverURL,
                        remoteCache?.identifier == identifier,
