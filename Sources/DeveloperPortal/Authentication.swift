@@ -327,7 +327,7 @@ public extension DeveloperPortal {
             "Accept": "text/x-xml-plist",
             "X-Mme-Client-Info": clientInfo,
             "User-Agent": userAgent,
-            "X-Xcode-Version": "14.2 (14C18)",
+            "X-Xcode-Version": "27.0 (27A5218g)",
             "X-Apple-App-Info": "com.apple.gs.xcode.auth",
             "Connection": "close"
         ]
