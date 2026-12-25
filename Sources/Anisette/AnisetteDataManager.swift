@@ -251,8 +251,54 @@ public final class AnisetteDataManager: @unchecked Sendable {
         let newAdiBlob: Data?
         let timestamp: Date
     }
+
+    private final class RemoteFetchGate: @unchecked Sendable {
+        private let lock = NSLock()
+        private var isHeld = false
+        private var waiters: [CheckedContinuation<Void, Never>] = []
+
+        func acquire() async {
+            await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
+                lock.lock()
+                if isHeld {
+                    waiters.append(continuation)
+                    lock.unlock()
+                } else {
+                    isHeld = true
+                    lock.unlock()
+                    continuation.resume()
+                }
+            }
+        }
+
+        func release() {
+            lock.lock()
+            if waiters.isEmpty {
+                isHeld = false
+                lock.unlock()
+            } else {
+                let continuation = waiters.removeFirst()
+                lock.unlock()
+                continuation.resume()
+            }
+        }
+    }
+
     private let remoteCacheLock = NSLock()
     private var remoteCache: RemoteAnisetteCacheEntry?
+    private let remoteFetchGatesLock = NSLock()
+    private var remoteFetchGates: [URL: RemoteFetchGate] = [:]
+
+    private func remoteFetchGate(for serverURL: URL) -> RemoteFetchGate {
+        remoteFetchGatesLock.lock()
+        defer { remoteFetchGatesLock.unlock() }
+        if let gate = remoteFetchGates[serverURL] {
+            return gate
+        }
+        let gate = RemoteFetchGate()
+        remoteFetchGates[serverURL] = gate
+        return gate
+    }
     
     public func clearCache() {
         remoteCacheLock.lock()
@@ -425,13 +471,27 @@ public final class AnisetteDataManager: @unchecked Sendable {
             throw AnisetteError.modeNotConfigured
         }
 
+        var acquiredRemoteFetchGate: RemoteFetchGate?
+        defer { acquiredRemoteFetchGate?.release() }
+
         if case .remote(let serverURL) = resolvedMode {
-            let cache = remoteCacheLock.withLock { remoteCache }
-            if let cache,
-               cache.serverURL == serverURL,
-               cache.identifier == identifier,
-               Date().timeIntervalSince(cache.timestamp) < Constants.Anisette.remoteCacheDuration 
-            {
+            let hasValidCache: (RemoteAnisetteCacheEntry) -> Bool = { cache in
+                cache.serverURL == serverURL &&
+                    cache.identifier == identifier &&
+                    Date().timeIntervalSince(cache.timestamp) < Constants.Anisette.remoteCacheDuration
+            }
+
+            if let cache = remoteCacheLock.withLock({ remoteCache }), hasValidCache(cache) {
+                debugLog("[AnisetteDataManager] Reusing cached remote Anisette data for \(serverURL.absoluteString) (age: \(String(format: "%.1fs", Date().timeIntervalSince(cache.timestamp))))")
+                return (cache.data, cache.newAdiBlob)
+            }
+
+            let gate = remoteFetchGate(for: serverURL)
+            await gate.acquire()
+            acquiredRemoteFetchGate = gate
+
+            // Another caller may have populated the cache while this call waited.
+            if let cache = remoteCacheLock.withLock({ remoteCache }), hasValidCache(cache) {
                 debugLog("[AnisetteDataManager] Reusing cached remote Anisette data for \(serverURL.absoluteString) (age: \(String(format: "%.1fs", Date().timeIntervalSince(cache.timestamp))))")
                 return (cache.data, cache.newAdiBlob)
             }
