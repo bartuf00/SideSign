@@ -247,6 +247,7 @@ public final class AnisetteDataManager: @unchecked Sendable {
     private struct RemoteAnisetteCacheEntry {
         let serverURL: URL
         let identifier: UUID
+        let requestFingerprint: String
         let data: AnisetteData
         let newAdiBlob: Data?
         let timestamp: Date
@@ -298,6 +299,69 @@ public final class AnisetteDataManager: @unchecked Sendable {
         let gate = RemoteFetchGate()
         remoteFetchGates[serverURL] = gate
         return gate
+    }
+
+    private func effectiveRemoteRequestHeaders(
+        headers: AnisetteRequestHeaders?,
+        identifier: UUID,
+        clientInfo: String,
+        userAgent: String
+    ) -> AnisetteRequestHeaders {
+        AnisetteRequestHeaders.defaultHeaders
+            .applyingOverrides(headers)
+            .with {
+                if $0.deviceID == nil {
+                    $0.deviceID = identifier.uuidString.uppercased()
+                }
+                if headers?.clientInfo == nil {
+                    $0.clientInfo = clientInfo
+                }
+                if headers?.userAgent == nil {
+                    $0.userAgent = userAgent
+                }
+            }
+    }
+
+    private func appendFingerprintValue(_ value: String?, to data: inout Data) {
+        guard let value else {
+            data.append(0)
+            return
+        }
+
+        data.append(1)
+        let valueData = Data(value.utf8)
+        data.append(Data("\(valueData.count):".utf8))
+        data.append(valueData)
+    }
+
+    private func remoteRequestFingerprint(
+        identifier: UUID,
+        existingAdiBlob: Data?,
+        headers: AnisetteRequestHeaders
+    ) -> String {
+        var fingerprintData = Data()
+        appendFingerprintValue(identifier.uuidString, to: &fingerprintData)
+        appendFingerprintValue(existingAdiBlob.map { computeSHA256(data: $0) }, to: &fingerprintData)
+
+        // These are the effective values used to construct the anisette requests.
+        appendFingerprintValue(headers.machineID, to: &fingerprintData)
+        appendFingerprintValue(headers.oneTimePassword, to: &fingerprintData)
+        appendFingerprintValue(headers.localUserID, to: &fingerprintData)
+        appendFingerprintValue(headers.routingInfo, to: &fingerprintData)
+        appendFingerprintValue(headers.deviceID, to: &fingerprintData)
+        appendFingerprintValue(headers.serialNumber, to: &fingerprintData)
+        appendFingerprintValue(headers.clientInfo, to: &fingerprintData)
+        appendFingerprintValue(headers.userAgent, to: &fingerprintData)
+        appendFingerprintValue(headers.clientTime, to: &fingerprintData)
+        appendFingerprintValue(headers.locale, to: &fingerprintData)
+        appendFingerprintValue(headers.timeZone, to: &fingerprintData)
+        appendFingerprintValue(headers.contentType, to: &fingerprintData)
+        appendFingerprintValue(headers.accept, to: &fingerprintData)
+        appendFingerprintValue(headers.date?.timeIntervalSinceReferenceDate.description, to: &fingerprintData)
+
+        return SHA256.hash(data: fingerprintData)
+            .map { String(format: "%02x", $0) }
+            .joined()
     }
     
     public func clearCache() {
@@ -471,6 +535,28 @@ public final class AnisetteDataManager: @unchecked Sendable {
             throw AnisetteError.modeNotConfigured
         }
 
+        let windowsClientInfo = "<PC> <Windows;6.2(0,0);9200> <com.apple.AuthKit/1 (com.apple.iTunes/12.12.4.1)>"
+        let akdUserAgent = "akd/1.0 CFNetwork/808.1.4"
+        var clientInfo = headers?.clientInfo ?? windowsClientInfo
+        if clientInfo.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            clientInfo = windowsClientInfo
+        }
+        var userAgent = headers?.userAgent ?? akdUserAgent
+        if userAgent.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            userAgent = akdUserAgent
+        }
+        let effectiveHeaders = effectiveRemoteRequestHeaders(
+            headers: headers,
+            identifier: identifier,
+            clientInfo: clientInfo,
+            userAgent: userAgent
+        )
+        let requestFingerprint = remoteRequestFingerprint(
+            identifier: identifier,
+            existingAdiBlob: existingAdiBlob,
+            headers: effectiveHeaders
+        )
+
         var acquiredRemoteFetchGate: RemoteFetchGate?
         defer { acquiredRemoteFetchGate?.release() }
 
@@ -478,6 +564,7 @@ public final class AnisetteDataManager: @unchecked Sendable {
             let hasValidCache: (RemoteAnisetteCacheEntry) -> Bool = { cache in
                 cache.serverURL == serverURL &&
                     cache.identifier == identifier &&
+                    cache.requestFingerprint == requestFingerprint &&
                     Date().timeIntervalSince(cache.timestamp) < Constants.Anisette.remoteCacheDuration
             }
 
@@ -497,23 +584,13 @@ public final class AnisetteDataManager: @unchecked Sendable {
             }
         }
 
-        let windowsClientInfo = "<PC> <Windows;6.2(0,0);9200> <com.apple.AuthKit/1 (com.apple.iTunes/12.12.4.1)>"
-        let akdUserAgent = "akd/1.0 CFNetwork/808.1.4"
-        var clientInfo = headers?.clientInfo ?? windowsClientInfo
-        if clientInfo.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-            clientInfo = windowsClientInfo
-        }
-        var userAgent = headers?.userAgent ?? akdUserAgent
-        if userAgent.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-            userAgent = akdUserAgent
-        }
         let client = try await getClient(for: resolvedMode, clientInfo: clientInfo, userAgent: userAgent)
 
         do {
             let (rawHeaders, newBlob) = try await client.getAnisetteData(
                 identifier: identifier,
                 storage: .memory(existingBlob: existingAdiBlob),
-                headers: headers
+                headers: effectiveHeaders
             )
 
             let anisetteData = try Self.validateAndCreateAnisetteData(from: rawHeaders)
@@ -523,6 +600,7 @@ public final class AnisetteDataManager: @unchecked Sendable {
                 remoteCache = RemoteAnisetteCacheEntry(
                     serverURL: serverURL,
                     identifier: identifier,
+                    requestFingerprint: requestFingerprint,
                     data: anisetteData,
                     newAdiBlob: newBlob,
                     timestamp: Date()
@@ -534,7 +612,10 @@ public final class AnisetteDataManager: @unchecked Sendable {
         } catch {
             if case .remote(let serverURL) = resolvedMode {
                 remoteCacheLock.lock()
-                if remoteCache?.serverURL == serverURL {
+                if remoteCache?.serverURL == serverURL,
+                   remoteCache?.identifier == identifier,
+                   remoteCache?.requestFingerprint == requestFingerprint
+                {
                     remoteCache = nil
                 }
                 remoteCacheLock.unlock()
